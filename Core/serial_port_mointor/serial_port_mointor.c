@@ -289,10 +289,10 @@ void serial_monitor_send_bytes(const uint8_t *data, uint16_t len)
     for (uint16_t i = 0; i < len; i++)
     {
         uint16_t next_head = (uint16_t)((s_tx_ring_head + 1U) % TX_RING_SIZE);
-        while (next_head == s_tx_ring_tail)
+        if (next_head == s_tx_ring_tail)
         {
-            /* Wait for ISR to drain a byte */
-            serial_monitor_pump_tx();
+            /* Never block main/UI loop if TX ring is full */
+            break;
         }
 
         s_tx_ring[s_tx_ring_head] = data[i];
@@ -867,6 +867,7 @@ static void handle_ascii_command(uint8_t cmd, const meter_reading_t *r, const se
 /* ========================================================================== */
 static void check_settings_changes(const settings_t *s, const meter_reading_t *r)
 {
+    (void)r;
     if (!s) return;
 
     if (!s_shadow_valid)
@@ -876,154 +877,15 @@ static void check_settings_changes(const settings_t *s, const meter_reading_t *r
         return;
     }
 
-    bool k_changed          = (s->k_constant != s_shadow_cfg.k_constant);
-    bool tc_changed         = (s->temp_coef != s_shadow_cfg.temp_coef);
-    bool tds_changed        = (s->tds_coef != s_shadow_cfg.tds_coef);
-    bool temp_cal_changed   = (s->temp_cal_offset != s_shadow_cfg.temp_cal_offset);
-    bool temp_unit_changed  = (s->temp_unit != s_shadow_cfg.temp_unit);
-    bool temp_probe_changed = (s->temp_probe_type != s_shadow_cfg.temp_probe_type);
-    bool ec_factor_changed  = (s->ec_factor != s_shadow_cfg.ec_factor);
-    bool ec_offset_changed  = (s->ec_offset != s_shadow_cfg.ec_offset);
-    bool cal_pts_changed    = (s->cal_points_count != s_shadow_cfg.cal_points_count);
-    bool mode_changed       = (s->measure_mode != s_shadow_cfg.measure_mode);
-    bool baud_changed       = (s->baud_rate != s_shadow_cfg.baud_rate && s->baud_rate >= 4800);
-    bool r1_changed         = (s->relay1_on_val != s_shadow_cfg.relay1_on_val ||
-                               s->relay1_off_val != s_shadow_cfg.relay1_off_val ||
-                               s->relay1_func != s_shadow_cfg.relay1_func);
-    bool r2_changed         = (s->relay2_on_val != s_shadow_cfg.relay2_on_val ||
-                               s->relay2_off_val != s_shadow_cfg.relay2_off_val ||
-                               s->relay2_func != s_shadow_cfg.relay2_func);
-
-    if (k_changed || tc_changed || tds_changed || temp_cal_changed || temp_unit_changed ||
-        temp_probe_changed || ec_factor_changed || ec_offset_changed || cal_pts_changed ||
-        mode_changed || baud_changed || r1_changed || r2_changed)
+    if (s->baud_rate != s_shadow_cfg.baud_rate && s->baud_rate >= 4800)
     {
-        serial_monitor_send_str("\r\n************************************************************************\r\n");
-        serial_monitor_send_str(">>> [SETTING CHANGED] Active Measurement Parameters Updated by User <<<\r\n");
-        serial_monitor_send_str("************************************************************************\r\n");
-
-        if (k_changed)
-        {
-            char old_b[12], new_b[12];
-            format_float(s_shadow_cfg.k_constant, 4, old_b, sizeof(old_b));
-            format_float(s->k_constant, 4, new_b, sizeof(new_b));
-            char line[80];
-            snprintf(line, sizeof(line), "  Cell Constant K  : %s -> %s (1/cm)\r\n", old_b, new_b);
-            serial_monitor_send_str(line);
-        }
-
-        if (ec_factor_changed || ec_offset_changed || cal_pts_changed)
-        {
-            char old_f[10], new_f[10], old_o[10], new_o[10];
-            format_float(s_shadow_cfg.ec_factor, 3, old_f, sizeof(old_f));
-            format_float(s->ec_factor, 3, new_f, sizeof(new_f));
-            format_float(s_shadow_cfg.ec_offset, 1, old_o, sizeof(old_o));
-            format_float(s->ec_offset, 1, new_o, sizeof(new_o));
-            char line[120];
-            snprintf(line, sizeof(line), "  Probe Cal        : Fac %s -> %s | Off %s -> %s uS (Pts: %d->%d)\r\n",
-                     old_f, new_f, old_o, new_o, s_shadow_cfg.cal_points_count, s->cal_points_count);
-            serial_monitor_send_str(line);
-        }
-
-        if (tc_changed)
-        {
-            char old_b[10], new_b[10];
-            format_float(s_shadow_cfg.temp_coef, 2, old_b, sizeof(old_b));
-            format_float(s->temp_coef, 2, new_b, sizeof(new_b));
-            char line[80];
-            snprintf(line, sizeof(line), "  Temp Coeff (TC)  : %s -> %s %%/C\r\n", old_b, new_b);
-            serial_monitor_send_str(line);
-        }
-
-        if (temp_cal_changed)
-        {
-            char old_b[10], new_b[10];
-            format_float(s_shadow_cfg.temp_cal_offset, 1, old_b, sizeof(old_b));
-            format_float(s->temp_cal_offset, 1, new_b, sizeof(new_b));
-            char line[80];
-            snprintf(line, sizeof(line), "  Temp Cal Offset  : %s -> %s C\r\n", old_b, new_b);
-            serial_monitor_send_str(line);
-        }
-
-        if (temp_unit_changed)
-        {
-            char line[80];
-            snprintf(line, sizeof(line), "  Temp Unit        : %s -> %s\r\n",
-                     (s_shadow_cfg.temp_unit == 1) ? "Fahrenheit (F)" : "Celsius (C)",
-                     (s->temp_unit == 1) ? "Fahrenheit (F)" : "Celsius (C)");
-            serial_monitor_send_str(line);
-        }
-
-        if (temp_probe_changed)
-        {
-            const char *p_old = (s_shadow_cfg.temp_probe_type == 0) ? "PT1000" : (s_shadow_cfg.temp_probe_type == 1 ? "NTC10K" : "MANUAL");
-            const char *p_new = (s->temp_probe_type == 0) ? "PT1000" : (s->temp_probe_type == 1 ? "NTC10K" : "MANUAL");
-            char line[80];
-            snprintf(line, sizeof(line), "  Temp Probe Type  : %s -> %s\r\n", p_old, p_new);
-            serial_monitor_send_str(line);
-        }
-
-        if (tds_changed)
-        {
-            char old_b[10], new_b[10];
-            format_float(s_shadow_cfg.tds_coef, 3, old_b, sizeof(old_b));
-            format_float(s->tds_coef, 3, new_b, sizeof(new_b));
-            char line[80];
-            snprintf(line, sizeof(line), "  TDS Factor       : %s -> %s\r\n", old_b, new_b);
-            serial_monitor_send_str(line);
-        }
-
-        if (r1_changed)
-        {
-            char on_b[10], off_b[10];
-            format_float(s->relay1_on_val, 1, on_b, sizeof(on_b));
-            format_float(s->relay1_off_val, 1, off_b, sizeof(off_b));
-            char line[100];
-            snprintf(line, sizeof(line), "  Relay 1 Updated  : Func %d (ON: %s, OFF: %s)\r\n",
-                     s->relay1_func, on_b, off_b);
-            serial_monitor_send_str(line);
-        }
-
-        if (r2_changed)
-        {
-            char on_b[10], off_b[10];
-            format_float(s->relay2_on_val, 1, on_b, sizeof(on_b));
-            format_float(s->relay2_off_val, 1, off_b, sizeof(off_b));
-            char line[100];
-            snprintf(line, sizeof(line), "  Relay 2 Updated  : Func %d (ON: %s, OFF: %s)\r\n",
-                     s->relay2_func, on_b, off_b);
-            serial_monitor_send_str(line);
-        }
-
-        if (mode_changed)
-        {
-            char line[80];
-            snprintf(line, sizeof(line), "  Operating Mode   : %s -> %s\r\n",
-                     (s_shadow_cfg.measure_mode == 1) ? "SIM 1413uS" : "REAL PROBE",
-                     (s->measure_mode == 1) ? "SIM 1413uS" : "REAL PROBE");
-            serial_monitor_send_str(line);
-        }
-
-        if (baud_changed)
-        {
-            char line[80];
-            snprintf(line, sizeof(line), "  Modbus Baud      : %lu -> %lu bps\r\n",
-                     s_shadow_cfg.baud_rate, s->baud_rate);
-            serial_monitor_send_str(line);
-
-            USART1->CR1 &= ~USART_CR1_UE;
-            USART1->BRR = (SystemCoreClock + (s->baud_rate / 2)) / s->baud_rate;
-            s_char_timeout_ms = (38500UL / s->baud_rate) + 2;
-            USART1->CR1 |= USART_CR1_UE;
-        }
-
-        serial_monitor_send_str("------------------------------------------------------------------------\r\n");
-
-        /* Print calculation formula impact immediately */
-        print_formulas(r, s);
-
-        s_shadow_cfg = *s;
+        USART1->CR1 &= ~USART_CR1_UE;
+        USART1->BRR = (SystemCoreClock + (s->baud_rate / 2)) / s->baud_rate;
+        s_char_timeout_ms = (38500UL / s->baud_rate) + 2;
+        USART1->CR1 |= USART_CR1_UE;
     }
+
+    s_shadow_cfg = *s;
 }
 
 /* ========================================================================== */
@@ -1042,7 +904,7 @@ void serial_monitor_task(const meter_reading_t *r, const settings_t *s)
         uint8_t cur_r1 = (s_relay1_override >= 0) ? (uint8_t)s_relay1_override : r->relay1_state;
         uint8_t cur_r2 = (s_relay2_override >= 0) ? (uint8_t)s_relay2_override : r->relay2_state;
 
-        if (s_prev_relay1_state >= 0 && cur_r1 != (uint8_t)s_prev_relay1_state)
+        if (s_streaming_enabled && s_prev_relay1_state >= 0 && cur_r1 != (uint8_t)s_prev_relay1_state)
         {
             char val_buf[12], on_buf[12], off_buf[12];
             format_float(r->cond_us, 1, val_buf, sizeof(val_buf));
@@ -1060,7 +922,7 @@ void serial_monitor_task(const meter_reading_t *r, const settings_t *s)
         }
         s_prev_relay1_state = cur_r1;
 
-        if (s_prev_relay2_state >= 0 && cur_r2 != (uint8_t)s_prev_relay2_state)
+        if (s_streaming_enabled && s_prev_relay2_state >= 0 && cur_r2 != (uint8_t)s_prev_relay2_state)
         {
             char val_buf[12], on_buf[12], off_buf[12];
             format_float(r->cond_us, 1, val_buf, sizeof(val_buf));

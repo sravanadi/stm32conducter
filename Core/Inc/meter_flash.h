@@ -13,8 +13,10 @@
 extern "C" {
 #endif
 
-#define METER_FLASH_PAGE_NUM        31
-#define METER_FLASH_BASE_ADDR       0x0800F800UL
+#define METER_FLASH_PAGE_A_NUM      30
+#define METER_FLASH_PAGE_A_ADDR     0x0800F000UL
+#define METER_FLASH_PAGE_B_NUM      31
+#define METER_FLASH_PAGE_B_ADDR     0x0800F800UL
 
 /**
  * @brief Load settings from Flash. If invalid/corrupted, loads defaults.

@@ -11,7 +11,7 @@
 #include "buttons.h"
 #include "stm32g0xx_hal.h"
 
-#define DEBOUNCE_TIME_MS       12    /* 12 ms crisp, ultra-responsive debounce */
+#define DEBOUNCE_TIME_MS       25    /* 25 ms reliable tactile switch debounce */
 #define LONG_PRESS_TIME_MS     400   /* 400 ms hold on MENU to return to measurement */
 #define REPEAT_DELAY_MS        250   /* 250 ms hold before auto-repeat begins */
 #define REPEAT_RATE_MS         60    /* 60 ms repeat interval (~16 steps/second) */

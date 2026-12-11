@@ -38,7 +38,7 @@ $defines = @(
 $cflags = @(
     "-mcpu=cortex-m0plus",
     "-mthumb",
-    "-O2",
+    "-Os",
     "-Wall",
     "-Wextra",
     "-fdata-sections",

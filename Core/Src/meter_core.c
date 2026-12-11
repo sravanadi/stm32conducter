@@ -20,9 +20,10 @@ void meter_core_default_settings(settings_t *s) {
 
   s->magic = METER_SETTINGS_MAGIC;
   s->version = METER_SETTINGS_VERSION;
+  s->save_seq = 1;
 
-  /* 1. Probe Settings */
-  s->k_constant = 0.0852f;
+  /* 1. Probe Settings (Manual Ch 4 defaults: Constant=1.00, TempCoef=2.00%) */
+  s->k_constant = 1.0000f;
   s->ec_offset = 0.0f;
   s->ec_factor = 1.000f;
   s->cal_points_count = 0;
@@ -82,11 +83,58 @@ void meter_core_default_settings(settings_t *s) {
   s->last_measure_type = 0; /* 0 = COND default */
   s->last_sub_bar_mode = 0; /* 0 = Sub-bar mode 1 (Temp & K) */
 
-  /* 8. Sample Test Defaults: Formula (a+b)(c-d) */
-  s->sample_a = 10.0f;
-  s->sample_b = 5.0f;
-  s->sample_c = 20.0f;
-  s->sample_d = 4.0f;
+  /* 8. Sample Test Defaults: zeroed (no demo values) */
+  s->sample_a = 0.0f;
+  s->sample_b = 0.0f;
+  s->sample_c = 0.0f;
+  s->sample_d = 0.0f;
+
+  /* 9. RS-485 Digital Sensor Defaults */
+  static const uint16_t k_def_reg[UCHAN_COUNT] = {13, 0, 0, 0, 0, 0};
+  static const uint8_t k_def_fmt[UCHAN_COUNT] = {
+      TURB_FMT_UINT32_ABCD, TURB_FMT_INT16,       TURB_FMT_INT16,
+      TURB_FMT_UINT16,      TURB_FMT_UINT32_ABCD, TURB_FMT_UINT32_ABCD};
+  static const uint8_t k_def_scale[UCHAN_COUNT] = {
+      TURB_SCALE_1000, TURB_SCALE_100, TURB_SCALE_1,
+      TURB_SCALE_100,  TURB_SCALE_10,  TURB_SCALE_10};
+  static const float k_def_min[UCHAN_COUNT] = {0.0f,  0.0f, -2000.0f,
+                                               0.0f,  0.0f, 0.0f};
+  static const float k_def_max[UCHAN_COUNT] = {400.0f, 14.0f,  2000.0f,
+                                               20.0f,  1000.0f, 1000.0f};
+  memset(s->uchan, 0, sizeof(s->uchan));
+  for (uint8_t u = 0; u < UCHAN_COUNT; u++) {
+    s->uchan[u].factor = 1.0000f;
+    s->uchan[u].reg_addr = k_def_reg[u];
+    s->uchan[u].data_fmt = k_def_fmt[u];
+    s->uchan[u].scale = k_def_scale[u];
+    s->uchan[u].min_range = k_def_min[u];
+    s->uchan[u].max_range = k_def_max[u];
+  }
+  s->turb_slave_addr = 3;
+  s->modbus_float_order = MODBUS_FMT_INT16;
+  s->cond_slave_addr = 2;
+  s->sensor_count = 2;
+  memset(s->sensor_ids, 0, sizeof(s->sensor_ids));
+  s->sensor_ids[0] = 2;
+  s->sensor_ids[1] = 3;
+  memset(s->sensor_types, SENSOR_TYPE_AUTO, sizeof(s->sensor_types));
+
+  /* 10. Individual Sensor Max Ranges */
+  s->cond_max_range = 30000.0f;
+  s->res_max_range = 18200000.0f;
+  s->tds_max_range = 15000.0f;
+  s->sal_max_range = 70.0f;
+  s->temp_min_range = -10.0f;
+  s->temp_max_range = 130.0f;
+
+  /* 11. Universal EC/Multi-Param Modbus Map (default: Ch 4 Slave 2 map) */
+  s->ec_func_code = 0; /* FC03 */
+  s->ec_data_fmt = TURB_FMT_INT32_ABCD;
+  s->ec_reg_addr[0] = 0;  s->ec_scale[0] = TURB_SCALE_10;   /* EC: /10 (1 dec) */
+  s->ec_reg_addr[1] = 2;  s->ec_scale[1] = TURB_SCALE_10;   /* Temp: /10 (1 dec) */
+  s->ec_reg_addr[2] = 4;  s->ec_scale[2] = TURB_SCALE_1;    /* Res: x1 (Ohms) */
+  s->ec_reg_addr[3] = 8;  s->ec_scale[3] = TURB_SCALE_10;   /* TDS: /10 (1 dec) */
+  s->ec_reg_addr[4] = 10; s->ec_scale[4] = TURB_SCALE_100;  /* Sal: /100 (2 dec) */
 
   s->crc =
       crc16_modbus((const uint8_t *)s, sizeof(settings_t) - sizeof(uint16_t));
@@ -116,39 +164,40 @@ float pt1000_to_c(float ohms) {
   return (-3.9083e-3f + sqrtf(radicand)) / (2.0f * -5.775e-7f);
 }
 
-static float apply_calibration(float ec25, const settings_t *s) {
+static float apply_calibration_pts(float val, const float *std_pts,
+                                   const float *raw_pts, uint8_t count) {
   /* If multi-point calibration is configured, apply piecewise linear
    * interpolation */
-  if (s->cal_points_count >= 2) {
-    if (ec25 <= s->cal_raw[0]) {
-      if (s->cal_raw[0] > 0.0f)
-        return ec25 * (s->cal_std[0] / s->cal_raw[0]);
-      return ec25;
+  if (count >= 2) {
+    if (val <= raw_pts[0]) {
+      if (raw_pts[0] > 0.0f)
+        return val * (std_pts[0] / raw_pts[0]);
+      return val;
     }
-    for (uint8_t i = 0; i < s->cal_points_count - 1; i++) {
-      if (ec25 <= s->cal_raw[i + 1]) {
-        float span_raw = s->cal_raw[i + 1] - s->cal_raw[i];
+    for (uint8_t i = 0; i < count - 1; i++) {
+      if (val <= raw_pts[i + 1]) {
+        float span_raw = raw_pts[i + 1] - raw_pts[i];
         if (span_raw <= 0.0001f)
           span_raw = 0.0001f;
-        float t = (ec25 - s->cal_raw[i]) / span_raw;
-        return s->cal_std[i] + t * (s->cal_std[i + 1] - s->cal_std[i]);
+        float t = (val - raw_pts[i]) / span_raw;
+        return std_pts[i] + t * (std_pts[i + 1] - std_pts[i]);
       }
     }
     /* Extrapolate from the last segment */
-    uint8_t last = s->cal_points_count - 1;
-    float span_raw = s->cal_raw[last] - s->cal_raw[last - 1];
+    uint8_t last = count - 1;
+    float span_raw = raw_pts[last] - raw_pts[last - 1];
     if (span_raw <= 0.0001f)
       span_raw = 0.0001f;
-    float slope = (s->cal_std[last] - s->cal_std[last - 1]) / span_raw;
-    return s->cal_std[last] + slope * (ec25 - s->cal_raw[last]);
-  } else if (s->cal_points_count == 1) {
+    float slope = (std_pts[last] - std_pts[last - 1]) / span_raw;
+    return std_pts[last] + slope * (val - raw_pts[last]);
+  } else if (count == 1) {
     /* Single point standard ratio scaling */
-    if (s->cal_raw[0] > 0.0f) {
-      return ec25 * (s->cal_std[0] / s->cal_raw[0]);
+    if (raw_pts[0] > 0.0f) {
+      return val * (std_pts[0] / raw_pts[0]);
     }
   }
 
-  return ec25;
+  return val;
 }
 
 static float get_chan_val(const meter_reading_t *out, uint8_t chan) {
@@ -163,6 +212,13 @@ static float get_chan_val(const meter_reading_t *out, uint8_t chan) {
     return out->tds_ppm;
   case CURRENT_CHAN_SAL:
     return out->sal_ppt;
+  case CURRENT_CHAN_TURB:
+  case CURRENT_CHAN_PH:
+  case CURRENT_CHAN_ORP:
+  case CURRENT_CHAN_RCH:
+  case CURRENT_CHAN_BOD:
+  case CURRENT_CHAN_COD:
+    return out->uchan_val[chan - CURRENT_CHAN_TURB];
   default:
     return 0.0f;
   }
@@ -195,6 +251,13 @@ static float get_metric(const meter_reading_t *r, uint8_t func) {
     return r->tds_ppm;
   case RELAY_FUNC_SAL:
     return r->sal_ppt;
+  case RELAY_FUNC_TURB:
+  case RELAY_FUNC_PH:
+  case RELAY_FUNC_ORP:
+  case RELAY_FUNC_RCH:
+  case RELAY_FUNC_BOD:
+  case RELAY_FUNC_COD:
+    return r->uchan_val[func - RELAY_FUNC_TURB];
   default:
     return 0.0f;
   }
@@ -225,128 +288,111 @@ static float s_filtered_cond = 0.0f;
 static float s_steady_cond = 0.0f;
 static bool s_first_sample = true;
 
+static float s_filtered_uchan[UCHAN_COUNT];
+static float s_steady_uchan[UCHAN_COUNT];
+static bool s_first_uchan[UCHAN_COUNT] = {true, true, true, true, true, true};
+
+static void compute_uchan(uint8_t ch, const settings_t *s,
+                          meter_reading_t *out) {
+  float raw_v = uchan_get_val(ch);
+  bool fault = uchan_is_fault(ch);
+  out->uchan_fault[ch] = fault;
+  out->uchan_raw[ch] = raw_v;
+
+  if (fault) {
+    out->uchan_val[ch] = 0.0f;
+    s_filtered_uchan[ch] = 0.0f;
+    s_steady_uchan[ch] = 0.0f;
+    s_first_uchan[ch] = true;
+    return;
+  }
+
+  const rs485_uchan_cfg_t *c = &s->uchan[ch];
+  float cal_v = apply_calibration_pts(raw_v, c->cal_std, c->cal_raw, c->cal_count);
+  float val = (cal_v * c->factor) + c->offset;
+  if (ch != UCHAN_ORP && val < 0.0f)
+    val = 0.0f;
+
+  uint8_t filter_level = (s->display_speed >= 2) ? s->display_speed : 4;
+  if (s_first_uchan[ch]) {
+    s_filtered_uchan[ch] = val;
+    s_steady_uchan[ch] = val;
+    s_first_uchan[ch] = false;
+  } else {
+    s_filtered_uchan[ch] += (val - s_filtered_uchan[ch]) / (float)filter_level;
+    float deadband = fabsf(s_steady_uchan[ch]) * 0.004f;
+    if (deadband < 0.01f)
+      deadband = 0.01f;
+    float diff = s_filtered_uchan[ch] - s_steady_uchan[ch];
+    if (diff > deadband || diff < -deadband) {
+      s_steady_uchan[ch] = s_filtered_uchan[ch];
+    }
+  }
+  out->uchan_val[ch] = s_steady_uchan[ch];
+}
+
 void meter_compute(float cell_ohms, float temp_ohms, const settings_t *s,
                    meter_reading_t *out) {
+  (void)cell_ohms;
+  (void)temp_ohms;
   if (!s || !out)
     return;
   memset(out, 0, sizeof(meter_reading_t));
 
-  /* Check Simulation Mode */
-  if (s->measure_mode == 1) /* 1 = Sim. Measure */
-  {
-    /* Simulates standard 1413 uS/cm solution at 25 C for bench testing */
-    cell_ohms = (s->k_constant * 1000000.0f) / 1413.0f;
-    temp_ohms = 10000.0f; /* 25.0 C for NTC10K */
+  /* Universal Single-Channel RS-485 sensors (TURB, PH, ORP, RCH, BOD, COD) */
+  for (uint8_t ch = 0; ch < UCHAN_COUNT; ch++) {
+    compute_uchan(ch, s, out);
+  }
+  out->turb_ntu = out->uchan_val[UCHAN_TURB];
+  out->turb_raw_ntu = out->uchan_raw[UCHAN_TURB];
+  out->fault_turb = out->uchan_fault[UCHAN_TURB];
+
+  /* RS-485 Digital Conductivity Sensor (Slave 2: EC, Temp, Res, TDS, Sal) */
+  const cond_rs485_t *rs = cond_rs485_get();
+  if (!rs || rs->fault) {
+    out->fault_open = true;
+    out->fault_temp = true;
+    s_filtered_cond = 0.0f;
+    s_steady_cond = 0.0f;
+    s_first_sample = true;
+    out->current1_ma =
+        calc_ma(get_chan_val(out, s->curr1_chan), s->curr1_min_val,
+                s->curr1_max_val, s->curr1_type);
+    out->current2_ma =
+        calc_ma(get_chan_val(out, s->curr2_chan), s->curr2_min_val,
+                s->curr2_max_val, s->curr2_type);
+    return;
   }
 
-  out->cell_ohms = cell_ohms;
-  out->temp_ohms = temp_ohms;
-
-  /* Always compute real-time Sample Test Formula FVALUE = (a + b) * (c - d) */
-  out->sample_fval = (s->sample_a + s->sample_b) * (s->sample_c - s->sample_d);
-
-  /* Get Turbidity Reading from Digital RS-485 Sensor */
-  out->turb_ntu = turbidity_get_ntu();
-  out->fault_turb = turbidity_is_fault();
-
-  /* 1. Temperature Calculation */
-  float temp_c = 0.0f;
-  if (s->temp_probe_type == TEMP_PROBE_MANUAL) {
-    temp_c = s->manual_temp;
-  } else if (s->temp_probe_type == TEMP_PROBE_PT1000) {
-    temp_c = pt1000_to_c(temp_ohms);
-    if (temp_c < -50.0f || temp_c > 200.0f) {
-      out->fault_temp = true;
-      temp_c = 0.0f; /* No sensor connected: show clean 0.0 C */
-    }
-  } else {
-    temp_c = ntc10k_to_c(temp_ohms);
-    if (temp_c < -30.0f || temp_c > 160.0f) {
-      out->fault_temp = true;
-      temp_c = 0.0f; /* No sensor connected: show clean 0.0 C */
-    }
-  }
-
-  if (!out->fault_temp) {
-    temp_c += s->temp_cal_offset;
+  /* 1. Temperature Calculation (RS-485 sensor or manual override) */
+  float temp_c = (s->temp_probe_type == TEMP_PROBE_MANUAL)
+                     ? s->manual_temp
+                     : (rs->temp_c + s->temp_cal_offset);
+  if (temp_c < s->temp_min_range || temp_c > s->temp_max_range) {
+    out->fault_temp = true;
   }
   out->temp_c = temp_c;
-  out->temp_f = (out->fault_temp) ? 0.0f : ((temp_c * 1.8f) + 32.0f);
+  out->temp_f = out->fault_temp ? 0.0f : ((temp_c * 1.8f) + 32.0f);
+  out->temp_ohms = (rs->temp_ohms > 0.0f) ? rs->temp_ohms : 1000.0f;
 
-  /* 2. Open Circuit Detection (probe disconnected or dry in air) */
-  if (cell_ohms <= 0.0f || cell_ohms > 10000000.0f) {
-    out->fault_open = true;
-    out->cond_raw_us = 0.0f;
-    out->cond_us = 0.0f;
-    out->res_mohm_cm = 0.0f;
-    out->tds_ppm = 0.0f;
-    out->sal_ppt = 0.0f;
-    s_filtered_cond = 0.0f;
-    s_steady_cond = 0.0f;
-    s_first_sample = true;
-    out->current1_ma =
-        calc_ma(get_chan_val(out, s->curr1_chan), s->curr1_min_val,
-                s->curr1_max_val, s->curr1_type);
-    out->current2_ma =
-        calc_ma(get_chan_val(out, s->curr2_chan), s->curr2_min_val,
-                s->curr2_max_val, s->curr2_type);
-    return;
-  }
-
-  /* 3. Short Circuit Detection */
-  if (cell_ohms < 0.5f) {
-    out->fault_short = true;
-    out->out_of_range = true;
-    s_filtered_cond = 0.0f;
-    s_steady_cond = 0.0f;
-    s_first_sample = true;
-    out->current1_ma =
-        calc_ma(get_chan_val(out, s->curr1_chan), s->curr1_min_val,
-                s->curr1_max_val, s->curr1_type);
-    out->current2_ma =
-        calc_ma(get_chan_val(out, s->curr2_chan), s->curr2_min_val,
-                s->curr2_max_val, s->curr2_type);
-    return;
-  }
-
-  /* 3. Raw Conductivity: EC_t = K x (1 / R_cell) x 1e6 (uS/cm at sample
-   * temperature) */
-  float ec_t = (s->k_constant * 1000000.0f) / cell_ohms;
-  out->cond_raw_us = ec_t;
-
-  /* 4. Temperature Compensation to 25 C: EC25 = EC_t / (1 + coef/100 x (T -
-   * 25)) */
-  float comp_temp = (out->fault_temp) ? 25.0f : temp_c;
-  float comp_factor = 1.0f + (s->temp_coef / 100.0f) * (comp_temp - 25.0f);
-  if (comp_factor < 0.1f)
-    comp_factor = 0.1f;
-  float ec_25 = ec_t / comp_factor;
-
-  /* 5. Calibration adjustment: EC = calibration points applied to EC25, then x
-   * factor + offset */
-  float cal_ec = apply_calibration(ec_25, s);
+  /* 2. Conductivity (Reg 0-1, /10 uS/cm) + optional calibration & Display Speed */
+  out->cond_raw_us = rs->ec_us;
+  float cal_ec = apply_calibration_pts(rs->ec_us, s->cal_std, s->cal_raw,
+                                       s->cal_points_count);
   float ec = (cal_ec * s->ec_factor) + s->ec_offset;
   if (ec < 0.0f)
     ec = 0.0f;
 
-  /* 6. Display Speed: moving average of the readings over chosen buffer count
-   * (Levels 2, 4, 8, 16, 32) */
   uint8_t filter_level = (s->display_speed >= 2) ? s->display_speed : 4;
-
   if (s_first_sample || s_filtered_cond <= 0.0f) {
     s_filtered_cond = ec;
     s_steady_cond = ec;
     s_first_sample = false;
   } else {
-    /* Exponential moving average based on user configured Display Speed */
     s_filtered_cond += (ec - s_filtered_cond) / (float)filter_level;
-
-    /* Deadband damping: if small ADC jitter is within +/- 0.4% or 0.2 uS/cm,
-     * lock steady */
     float deadband = s_steady_cond * 0.004f;
     if (deadband < 0.2f)
       deadband = 0.2f;
-
     float diff = s_filtered_cond - s_steady_cond;
     if (diff > deadband || diff < -deadband) {
       s_steady_cond = s_filtered_cond;
@@ -357,35 +403,32 @@ void meter_compute(float cell_ohms, float temp_ohms, const settings_t *s,
     ec = 0.0f;
   out->cond_us = ec;
 
-  /* 7. Resistivity: RES = 1 / EC (Mohm.cm, capped at 18) */
-  if (ec > 0.0001f) {
-    out->res_mohm_cm = 1.0f / ec;
-    if (out->res_mohm_cm > 18.0f)
-      out->res_mohm_cm = 18.0f; /* Capped at 18 */
-  } else {
-    out->res_mohm_cm = 0.0f; /* Clean 0.00 when no probe / zero signal */
-  }
+  /* 3. Resistance / Resistivity (Reg 4-5 in Ohms -> MOhm.cm) */
+  out->cell_ohms = (rs->res_ohms > 0.0f)
+                       ? rs->res_ohms
+                       : ((ec > 0.001f) ? (1000000.0f / ec) : 1.0f);
+  out->res_mohm_cm = (rs->res_ohms > 0.0f)
+                         ? (rs->res_ohms / 1000000.0f)
+                         : ((ec > 0.0001f) ? (1.0f / ec) : 0.0f);
 
-  /* 8. TDS: TDS = EC x TDS coefficient */
-  out->tds_ppm = ec * s->tds_coef;
-  if (out->tds_ppm > 10000.0f) {
-    out->tds_ppm = 10000.0f;
-  }
+  /* 4. TDS (Reg 8-9, /10 mg/L) & Salinity (Reg 10-11, /100 PPT) */
+  out->tds_ppm = rs->tds_ppm;
+  out->sal_ppt = rs->sal_ppt;
 
-  /* 9. Salinity: SAL = EC in mS/cm x [factor, 0.50] (0~15 ppt) */
-  out->sal_ppt = (ec / 1000.0f) * 0.50f;
-  if (out->sal_ppt > 15.0f) {
-    out->sal_ppt = 15.0f;
-  }
-
-  /* 10. Out of range: nominal range is 200 uS/cm for probe K <= 0.15 */
-  float max_span = (s->k_constant <= 0.15f) ? 200.0f : 20000.0f;
-  if (ec > max_span ||
-      (s->last_measure_type == 2 && out->tds_ppm >= 10000.0f)) {
+  /* 5. Out-of-range detection against configured individual sensor ranges */
+  if (ec > s->cond_max_range || out->cell_ohms > s->res_max_range ||
+      out->tds_ppm > s->tds_max_range || out->sal_ppt > s->sal_max_range) {
     out->out_of_range = true;
   }
+  for (uint8_t ch = 0; ch < UCHAN_COUNT; ch++) {
+    if (!out->uchan_fault[ch] &&
+        (out->uchan_val[ch] < s->uchan[ch].min_range ||
+         out->uchan_val[ch] > s->uchan[ch].max_range)) {
+      out->out_of_range = true;
+    }
+  }
 
-  /* 11. Current Outputs calculation */
+  /* 6. Current Outputs calculation */
   out->current1_ma = calc_ma(get_chan_val(out, s->curr1_chan), s->curr1_min_val,
                              s->curr1_max_val, s->curr1_type);
   out->current2_ma = calc_ma(get_chan_val(out, s->curr2_chan), s->curr2_min_val,
@@ -396,18 +439,18 @@ void relay_step(meter_reading_t *r, const settings_t *s, uint32_t now_ms) {
   if (!r || !s)
     return;
 
-  /* Probe Fault Safe-State: if cell is open/short and safe-state option is 0,
-   * keep relays OFF */
-  if (r->fault_open || r->fault_short) {
-    if (s->relay_safe_state == 0) {
-      r->relay1_state = 0;
-      r->relay2_state = 0;
-      return;
-    }
-  }
+  bool r1_fault = (s->relay1_func >= RELAY_FUNC_TURB)
+                      ? r->uchan_fault[s->relay1_func - RELAY_FUNC_TURB]
+                      : (r->fault_open || r->fault_short);
+  bool r2_fault = (s->relay2_func >= RELAY_FUNC_TURB)
+                      ? r->uchan_fault[s->relay2_func - RELAY_FUNC_TURB]
+                      : (r->fault_open || r->fault_short);
 
   /* Relay 1 evaluation */
-  if (s->relay1_func == RELAY_FUNC_WASH) {
+  if (s->relay_safe_state == 0 && r1_fault &&
+      s->relay1_func != RELAY_FUNC_WASH) {
+    r->relay1_state = 0;
+  } else if (s->relay1_func == RELAY_FUNC_WASH) {
     uint32_t period_ms = (uint32_t)s->relay1_wash_int_min * 60000UL;
     uint32_t active_ms = (uint32_t)s->relay1_wash_time_s * 1000UL;
     if (period_ms == 0)
@@ -421,7 +464,10 @@ void relay_step(meter_reading_t *r, const settings_t *s, uint32_t now_ms) {
   }
 
   /* Relay 2 evaluation */
-  if (s->relay2_func == RELAY_FUNC_WASH) {
+  if (s->relay_safe_state == 0 && r2_fault &&
+      s->relay2_func != RELAY_FUNC_WASH) {
+    r->relay2_state = 0;
+  } else if (s->relay2_func == RELAY_FUNC_WASH) {
     uint32_t period_ms = (uint32_t)s->relay2_wash_int_min * 60000UL;
     uint32_t active_ms = (uint32_t)s->relay2_wash_time_s * 1000UL;
     if (period_ms == 0)
@@ -451,19 +497,34 @@ uint16_t crc16_modbus(const uint8_t *buf, uint16_t len) {
   return crc;
 }
 
-/* Encode 32-bit float in CDAB (3412 byte-swap) format per PDF Appendix */
-static void float_to_cdab(float val, uint8_t *out) {
-  union {
-    float f;
-    uint8_t b[4];
-  } u;
-  u.f = val;
-  /* In Little-Endian Cortex-M0+: u.b[0]=D, u.b[1]=C, u.b[2]=B, u.b[3]=A */
-  /* Desired wire order CDAB: u.b[1], u.b[0], u.b[3], u.b[2] */
-  out[0] = u.b[1]; /* C */
-  out[1] = u.b[0]; /* D */
-  out[2] = u.b[3]; /* A */
-  out[3] = u.b[2]; /* B */
+/* Encode 32-bit Modbus value: Float32 or x100 Signed/Unsigned Int32 (CDAB or ABCD) */
+static void encode_modbus_val(float val, uint8_t fmt, uint8_t *out) {
+  uint32_t raw = 0;
+
+  if (fmt == MODBUS_FMT_INT32_CDAB || fmt == MODBUS_FMT_INT32_ABCD) {
+    float scaled = val * 100.0f;
+    int32_t s32 = (scaled >= 0.0f) ? (int32_t)(scaled + 0.5f)
+                                   : (int32_t)(scaled - 0.5f);
+    raw = (uint32_t)s32;
+  } else if (fmt == MODBUS_FMT_UINT32_CDAB || fmt == MODBUS_FMT_UINT32_ABCD) {
+    float scaled = (val > 0.0f) ? (val * 100.0f) : 0.0f;
+    raw = (uint32_t)(scaled + 0.5f);
+  } else {
+    memcpy(&raw, &val, sizeof(raw));
+  }
+
+  /* Odd enum = Big-Endian ABCD (1234); even enum = Word-Swapped CDAB (3412) */
+  if (fmt & 1U) {
+    out[0] = (uint8_t)((raw >> 24) & 0xFFU); /* A */
+    out[1] = (uint8_t)((raw >> 16) & 0xFFU); /* B */
+    out[2] = (uint8_t)((raw >> 8) & 0xFFU);  /* C */
+    out[3] = (uint8_t)(raw & 0xFFU);         /* D */
+  } else {
+    out[0] = (uint8_t)((raw >> 8) & 0xFFU);  /* C */
+    out[1] = (uint8_t)(raw & 0xFFU);         /* D */
+    out[2] = (uint8_t)((raw >> 24) & 0xFFU); /* A */
+    out[3] = (uint8_t)((raw >> 16) & 0xFFU); /* B */
+  }
 }
 
 uint16_t modbus_handle(const uint8_t *rx, uint16_t rx_len, uint8_t *tx,
@@ -481,7 +542,7 @@ uint16_t modbus_handle(const uint8_t *rx, uint16_t rx_len, uint8_t *tx,
     return 0;
 
   uint8_t fc = rx[1];
-  if (fc != 0x04) /* Function Code 04: Read Input Registers */
+  if (fc != 0x04 && fc != 0x03) /* Support both FC04 Input & FC03 Holding Registers */
   {
     tx[0] = rx[0];
     tx[1] = fc | 0x80;
@@ -521,31 +582,33 @@ uint16_t modbus_handle(const uint8_t *rx, uint16_t rx_len, uint8_t *tx,
       (r->cell_ohms <= 0.0f || r->cond_us <= 0.0001f) ? 0.0f : r->tds_ppm;
   float m_sal =
       (r->cell_ohms <= 0.0f || r->cond_us <= 0.0001f) ? 0.0f : r->sal_ppt;
+  float m_turb = r->fault_turb ? 0.0f : r->turb_ntu;
+  uint8_t fo = s->modbus_float_order;
 
-  /* Reg 0..1: Temperature (C) in CDAB */
-  float_to_cdab(m_temp, &reg_bytes[0]);
+  /* Reg 0..1: Temperature (C) */
+  encode_modbus_val(m_temp, fo, &reg_bytes[0]);
 
-  /* Reg 2..3: Conductivity (uS/cm) in CDAB */
-  float_to_cdab(m_cond, &reg_bytes[4]);
+  /* Reg 2..3: Conductivity (uS/cm) */
+  encode_modbus_val(m_cond, fo, &reg_bytes[4]);
 
-  /* Reg 4..5: Resistivity (M-Ohm*cm) in CDAB */
-  float_to_cdab(m_res, &reg_bytes[8]);
+  /* Reg 4..5: Resistivity (M-Ohm*cm) */
+  encode_modbus_val(m_res, fo, &reg_bytes[8]);
 
-  /* Reg 6..7: Sample Test Formula FVALUE in CDAB */
-  float_to_cdab(r->sample_fval, &reg_bytes[12]);
+  /* Reg 6..7: Sample Test Formula FVALUE */
+  encode_modbus_val(r->sample_fval, fo, &reg_bytes[12]);
 
-  /* Reg 8..9: Turbidity (NTU) in CDAB */
-  float_to_cdab(r->turb_ntu, &reg_bytes[16]);
+  /* Reg 8..9: Turbidity (NTU) */
+  encode_modbus_val(m_turb, fo, &reg_bytes[16]);
 
-  /* Reg 12..13: TDS (ppm) in CDAB */
-  float_to_cdab(m_tds, &reg_bytes[24]);
+  /* Reg 12..13: TDS (ppm) */
+  encode_modbus_val(m_tds, fo, &reg_bytes[24]);
 
-  /* Reg 14..15: Salinity (ppt) in CDAB */
-  float_to_cdab(m_sal, &reg_bytes[28]);
+  /* Reg 14..15: Salinity (ppt) */
+  encode_modbus_val(m_sal, fo, &reg_bytes[28]);
 
   uint8_t byte_count = (uint8_t)(reg_count * 2);
   tx[0] = rx[0];
-  tx[1] = 0x04;
+  tx[1] = fc;
   tx[2] = byte_count;
 
   uint16_t offset = (uint16_t)(start_reg * 2);
